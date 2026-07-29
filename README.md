@@ -85,8 +85,10 @@ The tool recognises and prioritises the following categories of findings (not an
 | LSA / Credential Guard disabled | HIGH |
 | PowerShell history file | HIGH |
 | Known critical CVEs (Zerologon, PrintNightmare) | HIGH |
+| Secret in config file / connection string (user-correlated) | HIGH / MEDIUM |
 | DPAPI master keys | MEDIUM |
 | Leaked handles | MEDIUM |
+| Interesting local services (loopback only) | INFO |
 
 ### Linux (LinPEAS)
 
@@ -104,26 +106,32 @@ The tool recognises and prioritises the following categories of findings (not an
 | Writable /etc/passwd or shadow | HIGH |
 | High-risk Unix sockets | HIGH |
 | Security protections disabled (SELinux, Seccomp) | HIGH |
+| Secret in config file (literal value, user-correlated) | HIGH / MEDIUM |
 | Interesting files (pcap, private keys, credential files) | MEDIUM |
 | NFS no_root_squash | MEDIUM |
+| Interesting local services (loopback only) | INFO |
 
 ---
 
 ## How it works
 
-**Encoding detection** handles UTF-16 LE/BE (common when WinPEAS output is redirected on Windows), UTF-8 with BOM, and standard UTF-8. You don't need to think about it.
+peaseater runs each line of PEAS output through a few passes. The order matters: most of the value comes from throwing things away before anything gets matched.
 
-**OS auto-detection** fingerprints the content against Windows and Linux signal patterns and picks the right ruleset automatically. You can override with `--windows` or `--linux` if needed.
+**Encoding and OS detection** are automatic. It handles UTF-16 (common when WinPEAS is redirected on Windows), UTF-8, and BOM variants, and fingerprints the content to pick the Windows or Linux ruleset. Override with `--windows` or `--linux` if it ever guesses wrong.
 
-**Noise filtering** strips out TCP port tables, hotfix lists, certificate directories, snap package duplicates, standard SUID binaries with historical-only GTFOBins annotations, and CapBnd/CapInh process capability sets before anything gets matched. This is most of the work.
+**Noise filtering** is where most of the work happens. Port tables, hotfix lists, certificate dumps, snap duplicates, standard SUID binaries, and process capability sets all get stripped before matching, so the rules only ever see lines worth looking at.
 
-**Pattern matching** runs every surviving line against a prioritised rule set. Rules support per-rule exclusion lists, so `/usr/bin/mount` with an Apple_Mac_OSX annotation gets filtered while `/usr/bin/pkexec` with a CVE annotation does not.
+**Pattern matching** ranks what survives against a prioritised rule set. Rules can carry their own exclusions, so `/usr/bin/pkexec` with a real CVE annotation gets flagged while `/usr/bin/mount` with a historical GTFOBins note does not.
 
-**Token state awareness** (Windows) parses token privileges for their enabled/disabled state. A disabled SeBackupPrivilege is ranked HIGH since it is not immediately usable, while an enabled SeImpersonatePrivilege is ranked CRITICAL. In a mixed category, CRITICAL findings surface first and are individually labelled so nothing gets buried.
+**Token state awareness** (Windows) reads whether a privilege is actually enabled. An enabled SeImpersonatePrivilege is CRITICAL; a disabled one drops to HIGH so it doesn't inflate the ranking, but it still surfaces because groups like Backup Operators can re-enable it.
 
-**Uncategorised red bucket** catches the stuff the ruleset doesn't know about. On ANSI captures, any line painted red or yellow by PEAS that survives noise filtering but matches no rule gets surfaced at MEDIUM. It won't clutter your START HERE list but it will show up in the full output for you to review.
+**The uncategorised-red bucket** is the safety net. On ANSI captures, anything PEAS painted red or yellow that survives noise filtering but matches no rule gets surfaced at MEDIUM. It stays out of your START HERE list but catches findings the ruleset doesn't yet know about.
 
-**Section-aware deduplication** collapses noisy categories like writable HKLM registry keys, modifiable services, and Unix sockets into a compact list per section rather than one finding per line.
+**Content-based secret scanning** reads the actual values inside config files rather than just matching credential-looking filenames. It covers `database.json`, `.env`, and `wp-config.php` on Linux, and `web.config`, `appsettings.json`, and .NET connection strings on Windows (parsed field by field, so the SQL user and password come out together). It skips templated placeholders like `${DB_PASSWORD}`, groups the host/port/user/password from one file into a single finding, and raises anything whose username matches a local account to HIGH with a `su` or `runas` lead to test.
+
+**Local service correlation** surfaces services bound to `127.0.0.1` that an external scan would never see, and links them to found credentials. A database credential plus a matching database on loopback is exactly what you want to test first. Service names are always guesses, flagged as such.
+
+**Deduplication** collapses repetitive categories (writable registry keys, modifiable services, sockets, the same file across multiple sections) into one compact finding instead of forty near-identical lines.
 
 **Path-based deduplication** collapses the same file path appearing across multiple LinPEAS sections (common with pcap files and SSH keys) into a single finding.
 
@@ -171,6 +179,15 @@ On Windows, WinPEAS redirected with `>` commonly produces UTF-16 LE with a BOM. 
 - Parses existing WinPEAS and LinPEAS output; it does not execute PEAS itself.
 - Uses rule-based matching and prioritisation rather than exploit verification.
 - Findings should always be manually reviewed before exploitation or reporting.
+- The content-based secret scanner (Linux and Windows) trades some precision for recall. It will occasionally surface example configs or test values, and it only scans inside sections where PEAS dumps file contents. The uncategorised-red bucket does not help here: PEAS does not colour-highlight config-file contents, so config-embedded secrets are caught by the content scanner alone.
+- User correlation flags a credential whose username matches a local login user as a possible password-reuse lead. This is circumstantial, not confirmed. It is surfaced as HIGH to test, never auto-promoted to CRITICAL.
+- Local service detection infers the service from the port number (e.g. 3306 is probably MySQL). This is always a guess, never confirmed, and is shown at INFO. Confirm the actual service manually.
+
+---
+
+## Related tools
+
+- [nmap-triage](https://github.com/Justinkhz/nmap-triage) - parse and risk-rank Nmap XML output
 
 ---
 
