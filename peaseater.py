@@ -599,6 +599,360 @@ def token_severity(rule, clean_line):
     return None
 
 # ─────────────────────────────────────────────
+# CONTENT-BASED SECRET SCANNER (Linux)
+#
+# Filename matching (id_rsa, .pcap) misses the highest-value creds, which
+# live as literal values *inside* ordinarily-named config files
+# (database.json, .env, wp-config.php, settings.py). This pass reads those
+# values, but only inside sections where LinPEAS dumps file contents, and
+# rejects the two big false-positive sources: env-var/template placeholders
+# and package/log noise.
+# ─────────────────────────────────────────────
+
+# key = value  /  "key": "value"  — capture the key and the literal value.
+# The [\'"]? after the key handles JSON, where a closing quote sits between
+# the key and the colon:  "password": "secret"
+SECRET_KV = re.compile(
+    r'(?i)\b(pass(?:word|wd)?|pwd|secret|api[_-]?key|access[_-]?key|'
+    r'secret[_-]?key|auth[_-]?token|token|db[_-]?pass\w*)\b'
+    r'[\'"]?\s*[:=]\s*[\'"]?([^\'"\s,;}{]+)'
+)
+
+# Sections where LinPEAS prints raw file contents — only scan inside these.
+SECRET_SECTION_HINTS = (
+    'analyzing', 'searching', 'interesting', 'files', 'config',
+    'credential', 'password', 'env', 'web files', 'backup',
+)
+
+# Path fragments that are almost always noise or test fixtures.
+SECRET_PATH_EXCLUDE = re.compile(
+    r'(?i)(?:'
+    r'node_modules|/tests?/|/fixtures?/|resources/files/|'
+    r'dpkg\.log|bootstrap\.log|/apt/|base-passwd|'
+    r'/usr/share/doc|/usr/lib/python|dist-packages|site-packages|'
+    r'\.sample\b|example|/man\d?/|changelog'
+    r')'
+)
+
+# Template / env-var placeholder — the whole point of the prod-vs-dev split.
+SECRET_PLACEHOLDER = re.compile(r'\$\{|\{\{|%\w+%|<%|process\.env')
+
+def is_real_secret(value):
+    if not value:
+        return False
+    v = value.strip().strip('\'"')
+    if v.lower() in ('', 'null', 'none', 'nil', 'false', 'true', 'changeme',
+                     'yes', 'no', 'x', 'password', 'root', 'admin'):
+        return False
+    if len(v) < 4:
+        return False
+    if SECRET_PLACEHOLDER.search(value):
+        return False
+    # Reject PAM-style flag lines (e.g. "password required pam_unix.so")
+    if re.match(r'^(?:required|requisite|sufficient|optional|include)$', v, re.IGNORECASE):
+        return False
+    return True
+
+def section_is_scannable(section):
+    s = section.lower()
+    return any(h in s for h in SECRET_SECTION_HINTS)
+
+def parse_console_users(lines):
+    """
+    Parse the 'Users with console' section into a set of usernames.
+    A found credential whose username matches one of these is a probable
+    privesc lead (password reuse), not a dead-end service credential.
+    """
+    users = set()
+    in_section = False
+    for line in lines:
+        clean = strip_ansi(line).strip()
+        sec = detect_section(line)
+        if sec:
+            in_section = 'users with console' in sec.lower()
+            continue
+        if in_section:
+            # Format: nathan:x:1001:1001::/home/nathan:/bin/bash
+            m = re.match(r'^([a-z_][a-z0-9_-]{0,31}):.*:(?:/[\w/]+)?/(?:bash|sh|zsh|ksh|fish)\s*$', clean)
+            if m:
+                users.add(m.group(1))
+    return users
+
+def scan_secrets(lines, console_users):
+    """
+    Section-scoped content secret scan. Groups adjacent host/port/user/pass
+    keys from the same file block into one finding. Correlates the username
+    against console users and annotates (does NOT auto-promote to CRITICAL —
+    reuse is a lead to test, not a confirmed path).
+    Returns a list of dicts consumed as synthetic findings.
+    """
+    results         = []
+    current_section = 'Unknown'
+    current_path    = None
+    block           = {}
+    block_path      = None
+    block_section   = None
+
+    def flush_block():
+        nonlocal block, block_path, block_section
+        if not block:
+            return
+        secret_keys = [k for k in block if re.search(r'pass|secret|token|key', k, re.I)]
+        if not secret_keys:
+            block = {}
+            return
+        username = block.get('username') or block.get('user') or block.get('uid')
+        corr = username if (username and username in console_users) else None
+        parts = []
+        for k in ('host', 'hostname', 'port', 'database', 'db', 'username', 'user'):
+            if k in block:
+                parts.append(f"{k}={block[k]}")
+        for sk in secret_keys:
+            parts.append(f"{sk}={block[sk]}")
+        results.append({
+            'path':     block_path or 'unknown file',
+            'section':  block_section or current_section,
+            'summary':  '  '.join(parts),
+            'username': username,
+            'correlated_user': corr,
+        })
+        block = {}
+
+    for line in lines:
+        clean = strip_ansi(line).strip()
+
+        sec = detect_section(line)
+        if sec:
+            flush_block()
+            current_section = sec
+            current_path    = None
+            block_path      = None
+            block_section   = None
+            continue
+
+        if not section_is_scannable(current_section):
+            continue
+
+        # Track the file path a block belongs to (LinPEAS prints the path,
+        # then the file's contents beneath it)
+        pathm = re.search(
+            r'(/[\w./\-]+\.(?:json|env|conf|cfg|ini|yml|yaml|xml|php|py|properties|txt|sh|js))\b',
+            clean)
+        if pathm:
+            flush_block()
+            current_path  = pathm.group(1)
+            block_path    = current_path
+            block_section = current_section
+
+        if SECRET_PATH_EXCLUDE.search(clean):
+            continue
+
+        # Grouping keys (host/port/user/database) even if not themselves secret
+        gm = re.match(
+            r'(?i)[\'"\s]*\b(host|hostname|port|database|db|user(?:name)?|uid)\b'
+            r'[\'"]?\s*[:=]\s*[\'"]?([^\'"\s,;}{]+)', clean)
+        if gm:
+            if block_path is None:
+                block_path    = current_path
+                block_section = current_section
+            block[gm.group(1).lower()] = gm.group(2)
+
+        # Secret key/value
+        for m in SECRET_KV.finditer(clean):
+            key, val = m.group(1).lower(), m.group(2)
+            if not is_real_secret(val):
+                continue
+            if block_path is None:
+                block_path    = current_path or 'unknown file'
+                block_section = current_section
+            block[key] = val
+
+    flush_block()
+    return results
+
+# ─────────────────────────────────────────────
+# CONTENT-BASED SECRET SCANNER (Windows)
+#
+# Windows equivalent of the Linux scanner. The high-value target is the
+# .NET connection string — one line, semicolon-delimited, carrying the SQL
+# username and password together:
+#   Server=x;Database=y;User ID=sa;Password=P@ss123
+# Also handles appsettings.json, web.config <add key.../>, .env, .ini,
+# and PowerShell/batch variable assignments.
+# ─────────────────────────────────────────────
+
+# Windows sections where PEAS prints file contents or config.
+WIN_SECRET_SECTION_HINTS = (
+    'analyzing', 'searching', 'interesting', 'files', 'config',
+    'credential', 'password', 'connection', 'web.config', 'iis',
+    'unattend', 'powershell', 'registry', 'sam', 'autologon',
+)
+
+# key=value assignments in .env / .ini / appsettings / ps1 / bat
+WIN_SECRET_KV = re.compile(
+    r'(?i)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|'
+    r'secret[_-]?key|auth[_-]?token|token|client[_-]?secret|'
+    r'connectionstring)\b[\'"]?\s*[:=]\s*[\'"]?([^\'"\r\n]+?)[\'"]?\s*$'
+)
+
+# Fields inside a .NET connection string (semicolon-delimited)
+CONNSTR_FIELD = re.compile(
+    r'(?i)\b(User\s*ID|Uid|Password|Pwd|Initial\s*Catalog|Database|'
+    r'Data\s*Source|Server|Address)\s*=\s*([^;\'"]+)'
+)
+
+# MSBuild/PowerShell/env placeholders to reject
+WIN_PLACEHOLDER = re.compile(r'\$\(|\{\{|%\w+%|\$env:|<%|__\w+__')
+
+def parse_windows_users(lines):
+    """
+    Parse local Windows usernames from the WinPEAS user enumeration.
+    Used to correlate found SQL/service credentials against real accounts.
+    """
+    users = set()
+    in_section = False
+    for line in lines:
+        clean = strip_ansi(line).strip()
+        sec = detect_section(line)
+        if sec:
+            s = sec.lower()
+            in_section = ('local users' in s or 'users information' in s
+                          or 'display information about local users' in s)
+            continue
+        if in_section:
+            # "User Name : svc_backup" or a bare token line
+            m = re.search(r'User\s*Name\s*:\s*([A-Za-z0-9._\-]+)', clean, re.IGNORECASE)
+            if m:
+                users.add(m.group(1).lower())
+    return users
+
+def parse_connection_string(line):
+    """Extract user/password/catalog/source from a .NET connection string."""
+    fields = {}
+    for m in CONNSTR_FIELD.finditer(line):
+        k = re.sub(r'\s+', '', m.group(1)).lower()
+        v = m.group(2).strip()
+        fields[k] = v
+    return fields
+
+def scan_secrets_windows(lines, win_users):
+    """
+    Windows content secret scan. Connection strings are parsed field-by-field
+    so the SQL username and password surface together. Correlates the SQL/
+    config username against local Windows users as a reuse lead (HIGH), never
+    an auto-CRITICAL.
+    """
+    results         = []
+    current_section = 'Unknown'
+    current_path    = None
+
+    for line in lines:
+        clean = strip_ansi(line).strip()
+
+        sec = detect_section(line)
+        if sec:
+            current_section = sec
+            current_path    = None
+            continue
+
+        if not any(h in current_section.lower() for h in WIN_SECRET_SECTION_HINTS):
+            continue
+
+        # Track a config file path
+        pathm = re.search(
+            r'([A-Za-z]:\\[\w\\.\- ]+\.(?:config|json|xml|ini|env|ps1|bat|txt))\b', clean)
+        if pathm:
+            current_path = pathm.group(1)
+
+        if SECRET_PATH_EXCLUDE.search(clean):
+            continue
+
+        # 1. Connection string on this line
+        if re.search(r'(?i)(?:User\s*ID|Uid)\s*=', clean) and re.search(r'(?i)(?:Password|Pwd)\s*=', clean):
+            fields = parse_connection_string(clean)
+            pwd = fields.get('password') or fields.get('pwd')
+            if pwd and is_real_secret(pwd) and not WIN_PLACEHOLDER.search(pwd):
+                user = fields.get('userid') or fields.get('uid')
+                parts = []
+                for k in ('datasource', 'server', 'address', 'initialcatalog', 'database'):
+                    if k in fields:
+                        parts.append(f"{k}={fields[k]}")
+                if user:
+                    parts.append(f"user={user}")
+                parts.append(f"password={pwd}")
+                corr = user.lower() if (user and user.lower() in win_users) else None
+                results.append({
+                    'path':     current_path or 'connection string',
+                    'section':  current_section,
+                    'summary':  '  '.join(parts),
+                    'username': user,
+                    'correlated_user': corr,
+                })
+            continue
+
+        # 2. Plain key=value secret
+        m = WIN_SECRET_KV.search(clean)
+        if m:
+            key, val = m.group(1).lower(), m.group(2).strip()
+            if is_real_secret(val) and not WIN_PLACEHOLDER.search(val):
+                results.append({
+                    'path':     current_path or 'config file',
+                    'section':  current_section,
+                    'summary':  f"{key}={val}",
+                    'username': None,
+                    'correlated_user': None,
+                })
+
+    return results
+
+# ─────────────────────────────────────────────
+# INTERESTING LOCAL SERVICES (loopback-only)
+#
+# A service bound to 127.0.0.1 is only reachable from this foothold — it
+# won't be in an external nmap scan, and it's exactly what a found local
+# credential can be tested against. Port→service is a GUESS (never asserted)
+# and the map is deliberately tiny: only services where local-only creds
+# actually matter.
+# ─────────────────────────────────────────────
+LOCAL_SERVICE_PORTS = {
+    '3306':  'MySQL/MariaDB',
+    '5432':  'PostgreSQL',
+    '1433':  'MSSQL',
+    '1521':  'Oracle DB',
+    '6379':  'Redis',
+    '27017': 'MongoDB',
+    '5984':  'CouchDB',
+    '9200':  'Elasticsearch',
+    '11211': 'Memcached',
+    '8000':  'web/app server',
+    '8080':  'web/app server',
+    '3000':  'web/app server (Node/Strapi)',
+    '5000':  'web/app server',
+}
+
+def scan_local_services(lines):
+    """
+    Find services listening on loopback only. Returns a list of
+    (port, addr, guess) tuples. Never asserts the service — always 'possible'.
+    Handles both Linux (127.0.0.1:3306) and Windows netstat (127.0.0.1   3306)
+    address/port formats.
+    """
+    found = {}
+    for line in lines:
+        clean = strip_ansi(line).strip()
+        # Must look like a listener line, not arbitrary text
+        if not re.search(r'(?i)\b(LISTEN|LISTENING|tcp|udp)\b', clean):
+            continue
+        # Linux: 127.0.0.1:3306   Windows: 127.0.0.1<spaces>3306
+        m = re.search(r'\b(127\.0\.0\.1|::1|localhost)(?:[:.]|\s+)(\d{2,5})\b', clean)
+        if not m:
+            continue
+        port = m.group(2)
+        if port in LOCAL_SERVICE_PORTS and port not in found:
+            found[port] = (port, m.group(1), LOCAL_SERVICE_PORTS[port])
+    return list(found.values())
+
+# ─────────────────────────────────────────────
 # PARSER
 # ─────────────────────────────────────────────
 def parse_file(filepath, os_mode):
@@ -682,6 +1036,86 @@ def parse_file(filepath, os_mode):
         if not matched and ansi_mode == 'ANSI' and colour_check(line):
             findings.append(Finding(RED_BUCKET, line, current_section, context_block))
 
+    # ── Content-based secret scan ──
+    # PEAS does not colour-highlight config-file contents, so the red bucket
+    # is structurally blind to config-embedded secrets. These dedicated passes
+    # read literal values inside config files instead.
+
+    # Local loopback services first, so found credentials can be correlated
+    # against a service that's actually listening.
+    local_services = scan_local_services(lines)
+    svc_by_port    = {p: guess for (p, addr, guess) in local_services}
+
+    def service_note(summary):
+        # If the credential block references a loopback port we detected,
+        # add a "matching service detected" confirmation line.
+        s = summary.lower()
+        # Direct port match (Linux config with explicit port)
+        for port, guess in svc_by_port.items():
+            if re.search(rf'[:.]{port}\b', summary) or f"port={port}" in s:
+                return (f"  Matching local service detected: possible {guess} "
+                        f"on 127.0.0.1:{port} — test creds here")
+        # DB connection string referencing loopback but no explicit port
+        # (e.g. MSSQL 'Server=127.0.0.1' defaults to 1433). Only link a DB
+        # cred to a DB service to stay conservative.
+        db_ports = {'3306', '5432', '1433', '1521', '27017'}
+        refs_loopback = ('127.0.0.1' in summary or 'localhost' in s)
+        looks_db = any(k in s for k in ('server=', 'data source=', 'database=', 'initial catalog='))
+        if refs_loopback and looks_db:
+            for port, guess in svc_by_port.items():
+                if port in db_ports:
+                    return (f"  Loopback DB credential and a possible {guess} "
+                            f"on 127.0.0.1:{port} were both found — likely testable here")
+        return ""
+
+    if os_mode == 'linux':
+        users = parse_console_users(lines)
+        hits  = scan_secrets(lines, users)
+        reuse_verb = 'su'
+    else:
+        users = parse_windows_users(lines)
+        hits  = scan_secrets_windows(lines, users)
+        reuse_verb = 'runas'
+
+    for hit in hits:
+        svc = service_note(hit['summary'])
+        if hit['correlated_user']:
+            sev  = 'HIGH'
+            note = (f"Secret in config file. Username '{hit['correlated_user']}' "
+                    f"matches a local user — possible password reuse, "
+                    f"test with: {reuse_verb} {hit['correlated_user']}")
+        else:
+            sev  = 'MEDIUM'
+            note = "Literal secret found inside a config file — verify and test"
+        if svc:
+            note += "." + svc
+
+        secret_rule = {
+            "priority": 6,
+            "category": "SECRET IN CONFIG FILE",
+            "severity": sev,
+            "patterns": [],
+            "note": note,
+        }
+        display = f"{hit['path']}  ->  {hit['summary']}"
+        findings.append(Finding(secret_rule, display, hit['section'], []))
+
+    # ── Interesting local services (loopback-only) ──
+    # INFO severity — context, not a finding to action on its own. Only shows
+    # services bound to 127.0.0.1 that an external scan would never see.
+    if local_services:
+        svc_rule = {
+            "priority": 95,
+            "category": "INTERESTING LOCAL SERVICES (loopback only)",
+            "severity": "INFO",
+            "patterns": [],
+            "note": "Bound to 127.0.0.1 — only reachable from this host. Service names are guesses; confirm manually.",
+            "section_dedup": False,
+        }
+        for (port, addr, guess) in local_services:
+            display = f"{addr}:{port}  possible {guess}"
+            findings.append(Finding(svc_rule, display, 'Active Ports', []))
+
     return findings, ansi_mode
 
 # ─────────────────────────────────────────────
@@ -705,9 +1139,10 @@ SEV_COLOUR = {
     'CRITICAL': C.RED    + C.BOLD,
     'HIGH':     C.YELLOW + C.BOLD,
     'MEDIUM':   C.CYAN,
+    'INFO':     C.DIM,
 }
 
-SEV_RANK = {'CRITICAL': 3, 'HIGH': 2, 'MEDIUM': 1}
+SEV_RANK = {'CRITICAL': 3, 'HIGH': 2, 'MEDIUM': 1, 'INFO': 0}
 
 def max_severity(findings_list):
     """Return the highest severity present in a list of findings."""
@@ -724,6 +1159,7 @@ def render(findings, filepath, ansi_mode, os_mode):
     crit     = sum(1 for f in findings if f.severity == 'CRITICAL')
     high     = sum(1 for f in findings if f.severity == 'HIGH')
     med      = sum(1 for f in findings if f.severity == 'MEDIUM')
+    info     = sum(1 for f in findings if f.severity == 'INFO')
     total    = len(findings)
     os_label = 'Windows (WinPEAS)' if os_mode == 'windows' else 'Linux (LinPEAS)'
 
@@ -734,10 +1170,11 @@ def render(findings, filepath, ansi_mode, os_mode):
     print(f"  File    : {filename}")
     print(f"  OS      : {os_label}")
     print(f"  Capture : {ansi_mode}")
+    info_part = f"  {C.DIM}INFO: {info}{C.RESET}" if info else ""
     print(f"  Unique  : {total} findings  |  "
           f"{C.RED+C.BOLD}CRITICAL: {crit}{C.RESET}  "
           f"{C.YELLOW+C.BOLD}HIGH: {high}{C.RESET}  "
-          f"{C.CYAN}MEDIUM: {med}{C.RESET}")
+          f"{C.CYAN}MEDIUM: {med}{C.RESET}{info_part}")
     print(C.BOLD + C.WHITE + '=' * W + C.RESET)
 
     # ── START HERE ────────────────────────────
@@ -789,9 +1226,14 @@ def render(findings, filepath, ansi_mode, os_mode):
         print(C.DIM + '  ' + '-' * 52 + C.RESET)
 
         group_mixed = len(set(f.severity for f in cat_findings)) > 1
+        # Never truncate credential findings — the value is the whole point
+        no_truncate = cat_findings[0].category == 'SECRET IN CONFIG FILE'
 
         for f in cat_findings:
-            raw = f.raw_line[:130] + ('...' if len(f.raw_line) > 130 else '')
+            if no_truncate:
+                raw = f.raw_line
+            else:
+                raw = f.raw_line[:130] + ('...' if len(f.raw_line) > 130 else '')
             # In a mixed-severity group, mark each finding with its own colour/tag
             fcol = SEV_COLOUR.get(f.severity, C.RESET) if group_mixed else col
             tag  = f"{fcol}[{f.severity}]{C.RESET} " if group_mixed else ''
@@ -833,6 +1275,7 @@ def write_json(findings, filepath, ansi_mode, os_mode, outpath):
             "critical": sum(1 for f in findings if f.severity == 'CRITICAL'),
             "high":     sum(1 for f in findings if f.severity == 'HIGH'),
             "medium":   sum(1 for f in findings if f.severity == 'MEDIUM'),
+            "info":     sum(1 for f in findings if f.severity == 'INFO'),
         },
         "findings": [f.to_dict() for f in findings],
     }
