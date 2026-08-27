@@ -46,33 +46,58 @@ class C:
     DIM    = '\033[2m'
     RESET  = '\033[0m'
 
+# Category name for the uncategorised red/yellow safety-net bucket.
+# Hidden from stdout by default (shown with --show-uncategorised); always
+# included in --json / --md.
+UNCATEGORISED_CAT = "UNCATEGORISED RED (PEAS flagged, no rule matched)"
+
 # ─────────────────────────────────────────────
 # OS AUTO-DETECTION
 # ─────────────────────────────────────────────
 def detect_os(raw):
-    """Detect WinPEAS vs LinPEAS based on content fingerprints."""
-    clean = strip_ansi(raw[:8000])  # only check top of file
+    """
+    Detect WinPEAS vs LinPEAS based on content fingerprints.
+
+    Scans a large sample (not just the top) because LinPEAS -a pushes the
+    first Linux-specific signals well past an 8KB window, behind a large
+    banner and legend. Uses weighted, unambiguous markers and breaks ties
+    toward Linux (plaintext WinPEAS markers are distinctive enough that a
+    genuine Windows file always scores on them).
+    """
+    clean = strip_ansi(raw[:60000])
+
+    # (pattern, weight) — high weight = unambiguous, can't appear on the other OS
     win_signals = [
-        r'WinPEAS',
-        r'winpeass?\.exe',
-        r'WINLPE-',
-        r'T%P%P%.*c%',
-        r'SeBackupPrivilege',
-        r'ConsentPromptBehaviorAdmin',
-        r'INLANEFREIGHT',
+        (r'\bWinPEAS\b', 5),
+        (r'winpeass?\.exe', 5),
+        (r'WINLPE-', 3),
+        (r'T%P%P%P%', 4),            # plaintext WinPEAS section marker (specific)
+        (r'SeBackupPrivilege', 4),
+        (r'SeImpersonatePrivilege', 4),
+        (r'ConsentPromptBehaviorAdmin', 4),
+        (r'\bHKLM\\', 2),
+        (r'C:\\Windows', 2),
+        (r'PartOfDomain', 3),
     ]
     lin_signals = [
-        r'LinPEAS',
-        r'linpeas\.sh',
-        r'uid=\d+\(\w+\)',
-        r'cap_setuid',
-        r'PermitRootLogin',
-        r'/etc/passwd',
-        r'Linux version \d+\.\d+',
+        (r'\bLinPEAS\b', 5),
+        (r'linpeas\.sh', 5),
+        (r'uid=\d+\(\w+\)\s+gid=', 5),
+        (r'cap_setuid', 4),
+        (r'PermitRootLogin', 3),
+        (r'/etc/passwd', 2),
+        (r'Linux version \d+\.\d+', 4),
+        (r'╔══════════╣', 2),        # LinPEAS section banner
+        (r'\bGTFOBins\b', 3),
+        (r'/bin/bash\b', 2),
     ]
-    win_score = sum(1 for p in win_signals if re.search(p, clean, re.IGNORECASE))
-    lin_score = sum(1 for p in lin_signals if re.search(p, clean, re.IGNORECASE))
-    return 'windows' if win_score >= lin_score else 'linux'
+    win_score = sum(w for p, w in win_signals if re.search(p, clean, re.IGNORECASE))
+    lin_score = sum(w for p, w in lin_signals if re.search(p, clean, re.IGNORECASE))
+    # Tie or ambiguous → Linux (the safer default; Windows markers are
+    # distinctive enough to win decisively when the file is really Windows).
+    return 'windows' if win_score > lin_score else 'linux'
+
+
 
 # ─────────────────────────────────────────────
 # SECTION DETECTION (shared — same format)
@@ -439,6 +464,23 @@ LIN_RULES = [
         "note": "Writable cron or systemd files run by root — replace with reverse shell",
     },
     {
+        "priority": 8, "category": "ROOT-RUN SCRIPT / INOTIFY WATCHER", "severity": "HIGH",
+        "patterns": [
+            # A root process executing a shell script (classic "writable script
+            # triggered by root" privesc, e.g. HTB Pilgrimage malwarescan.sh),
+            # or an inotifywait watcher. Excludes standard system rc scripts.
+            r'root\s+.*\s+/bin/(?:ba|da)?sh\s+(/\S+\.sh)\b',
+            r'root\s+.*\s+(/(?:usr/local|usr/s?bin|opt|home|tmp|var|srv|root)/\S+\.sh)\b',
+            r'\binotifywait\b',
+            r'\binotify\b.*\.sh\b',
+            r'root\s+.*\bwatch(?:er)?\b.*\.sh\b',
+        ],
+        "exclude": [
+            r'/etc/rc\.|/etc/init\.d/|/lib/systemd/|/usr/lib/systemd/',
+        ],
+        "note": "Root runs a script on a file event. If the script (or a binary it calls) is writable, that's root RCE. Check write perms on the script and everything it invokes.",
+    },
+    {
         "priority": 9, "category": "INTERESTING SUID BINARY", "severity": "HIGH",
         "patterns": [
             # Only SUID with an actual CVE in the annotation — historical GTFOBins
@@ -637,19 +679,43 @@ SECRET_PATH_EXCLUDE = re.compile(
 # Template / env-var placeholder — the whole point of the prod-vs-dev split.
 SECRET_PLACEHOLDER = re.compile(r'\$\{|\{\{|%\w+%|<%|process\.env')
 
+# Values that are configuration syntax or literals, never real secrets.
+# Covers nsswitch/PAM tokens, JSON/YAML booleans, and common config words.
+SECRET_STOPWORDS = {
+    '', 'null', 'none', 'nil', 'false', 'true', 'changeme', 'yes', 'no',
+    'x', 'password', 'passwd', 'root', 'admin', 'user', 'default', 'enable',
+    'enabled', 'disable', 'disabled', 'required', 'requisite', 'sufficient',
+    'optional', 'include', 'files', 'systemd', 'compat', 'dns', 'nis',
+    'shadow', 'group', 'db', 'ldap', 'mymachines', 'resolve', 'myhostname',
+    'string', 'boolean', 'integer', 'number', 'object', 'array', 'value',
+    'example', 'test', 'sample', 'localhost', 'undefined', 'empty',
+    'auto', 'on', 'off', 'set', 'unset', 'lock', 'nologin',
+}
+
 def is_real_secret(value):
     if not value:
         return False
-    v = value.strip().strip('\'"')
-    if v.lower() in ('', 'null', 'none', 'nil', 'false', 'true', 'changeme',
-                     'yes', 'no', 'x', 'password', 'root', 'admin'):
+    # Strip quotes and trailing config/JSON punctuation before judging
+    v = value.strip().strip('\'"').rstrip(',;:{}()[]').strip().strip('\'"')
+    low = v.lower()
+    if low in SECRET_STOPWORDS:
         return False
-    if len(v) < 4:
+    if len(v) < 6:               # real creds are rarely shorter; cuts noise
         return False
     if SECRET_PLACEHOLDER.search(value):
         return False
-    # Reject PAM-style flag lines (e.g. "password required pam_unix.so")
-    if re.match(r'^(?:required|requisite|sufficient|optional|include)$', v, re.IGNORECASE):
+    # Reject multi-word values — secrets don't contain spaces; config lines do
+    # (e.g. "files systemd", "required pam_unix.so")
+    if ' ' in v:
+        return False
+    # Reject pure lowercase dictionary-ish words (config tokens); require a
+    # secret to have some entropy signal: a digit, uppercase, or symbol.
+    if v.islower() and v.isalpha():
+        return False
+    # Reject filenames / module names (pam_unix.so, libnss_files.so.2, etc.)
+    if re.search(r'\.(?:so|conf|cfg|py|sh|txt|log|service|target|mount|pl|rb)\b', low):
+        return False
+    if re.match(r'^[a-z_]+\.[a-z0-9_.]+$', low):   # dotted lowercase module name
         return False
     return True
 
@@ -983,12 +1049,36 @@ def parse_file(filepath, os_mode):
     # filtering and only when nothing else matched, capped at MEDIUM.
     RED_BUCKET = {
         "priority": 90,
-        "category": "UNCATEGORISED RED (PEAS flagged, no rule matched)",
+        "category": UNCATEGORISED_CAT,
         "severity": "MEDIUM",
         "patterns": [],
         "note": "PEAS painted these red/yellow but no rule matched — review for findings the ruleset misses",
         "section_dedup": True,
     }
+
+    # The red bucket only fires on lines that look security-relevant. Without
+    # this gate, LinPEAS -a (which colours large PAM/GPG/postfix/syslog/cron
+    # dumps) turns the bucket into a copy of the raw file. A line must contain
+    # at least one of these to be surfaced as uncategorised-red.
+    RED_KEYWORDS = re.compile(
+        r'(?i)(?:pass|pwd|secret|token|cred|key\b|apikey|api_key|'
+        r'CVE-|vulnerab|exploit|writ(?:able|e access)|NOPASSWD|sudo|'
+        r'SUID|SGID|capab|root\b|admin|hash|private|backup|'
+        r'\.ssh|id_rsa|shadow|/etc/passwd|unquoted|hijack|impersonat)'
+    )
+
+    # Sections that LinPEAS -a fills with coloured but low-value content.
+    # These never feed the red bucket (rules still run inside them).
+    RED_SECTION_SKIP = (
+        'pam auth', 'pgp', 'gpg', 'postfix', 'syslog', 'dovecot',
+        'apache modules', 'php exec', 'd-bus', 'dbus', 'kerberos conf',
+        'ldap conf', 'analyzing ldap', 'cron', 'systemd path',
+        'environment', 'boot', 'grub', 'nfs exports check',
+    )
+
+    def red_section_skipped(section):
+        s = section.lower()
+        return any(h in s for h in RED_SECTION_SKIP)
 
     findings        = []
     current_section = 'Unknown'
@@ -1032,8 +1122,11 @@ def parse_file(filepath, os_mode):
                 break
 
         # Uncategorised-red bucket: line is painted red/yellow by PEAS,
-        # survived noise filtering, but no rule claimed it. Surface it.
-        if not matched and ansi_mode == 'ANSI' and colour_check(line):
+        # survived noise filtering, but no rule claimed it. Gated so it
+        # surfaces only security-relevant lines, not -a content dumps.
+        if (not matched and ansi_mode == 'ANSI' and colour_check(line)
+                and not red_section_skipped(current_section)
+                and RED_KEYWORDS.search(clean)):
             findings.append(Finding(RED_BUCKET, line, current_section, context_block))
 
     # ── Content-based secret scan ──
@@ -1153,9 +1246,18 @@ def sev_tag(severity):
     pad = ' ' * max(0, 8 - len(severity))
     return f"{col}[{severity}]{pad}{C.RESET}"
 
-def render(findings, filepath, ansi_mode, os_mode):
+def render(findings, filepath, ansi_mode, os_mode, show_uncategorised=False):
     W        = 68
     filename = os.path.basename(filepath)
+
+    # Separate the uncategorised-red safety-net bucket. Hidden from stdout by
+    # default — it's a "might contain something" net, not a finding list, and
+    # under -a it can be large. Shown inline only with --show-uncategorised.
+    uncat        = [f for f in findings if f.category == UNCATEGORISED_CAT]
+    uncat_count  = sum(1 + len(f.extra_lines) for f in uncat)
+    if not show_uncategorised:
+        findings = [f for f in findings if f.category != UNCATEGORISED_CAT]
+
     crit     = sum(1 for f in findings if f.severity == 'CRITICAL')
     high     = sum(1 for f in findings if f.severity == 'HIGH')
     med      = sum(1 for f in findings if f.severity == 'MEDIUM')
@@ -1257,6 +1359,10 @@ def render(findings, filepath, ansi_mode, os_mode):
             print()
 
     print(C.BOLD + C.WHITE + '=' * W + C.RESET)
+    if uncat_count and not show_uncategorised:
+        print(f"  {C.DIM}[i] {uncat_count} uncategorised red/yellow line"
+              f"{'s' if uncat_count != 1 else ''} not shown — "
+              f"rerun with --show-uncategorised to review{C.RESET}")
     print(C.DIM + '  Always verify findings manually before exploitation.' + C.RESET)
     print(C.BOLD + C.WHITE + '=' * W + C.RESET)
     print()
@@ -1367,6 +1473,7 @@ examples:
   python3 peaseater.py output.txt --windows    # force Windows mode
   python3 peaseater.py output.txt --linux      # force Linux mode
   python3 peaseater.py output.txt --json out.json --md out.md
+  python3 peaseater.py output.txt --show-uncategorised   # include the red-bucket net
         """
     )
     parser.add_argument('file', help='Path to PEAS output file')
@@ -1379,6 +1486,10 @@ examples:
                         help='Write findings as Markdown (default: <file>.peaseater.md)')
     parser.add_argument('--quiet', action='store_true',
                         help='Suppress stdout report (use with --json/--md)')
+    parser.add_argument('--show-uncategorised', '--show-uncategorized',
+                        dest='show_uncategorised', action='store_true',
+                        help='Show the uncategorised red/yellow bucket in the report '
+                             '(hidden by default; always present in --json/--md)')
     args = parser.parse_args()
 
     if not os.path.isfile(args.file):
@@ -1394,7 +1505,7 @@ examples:
         enc = 'utf-16' if bom[:2] in (b'\xff\xfe', b'\xfe\xff') else \
               'utf-8-sig' if bom[:3] == b'\xef\xbb\xbf' else 'utf-8'
         with open(args.file, 'r', encoding=enc, errors='replace') as f:
-            raw_sample = f.read(8000)
+            raw_sample = f.read(60000)
     except Exception as e:
         print(f"[!] Error reading file: {e}")
         sys.exit(1)
@@ -1417,7 +1528,8 @@ examples:
     findings = deduplicate(findings_raw)
 
     if not args.quiet:
-        render(findings, args.file, ansi_mode, os_mode)
+        render(findings, args.file, ansi_mode, os_mode,
+               show_uncategorised=args.show_uncategorised)
 
     if args.json is not None:
         out = args.file + '.peaseater.json' if args.json == 'AUTO' else args.json
